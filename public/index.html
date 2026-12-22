@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HyperTrade Command Center</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body data-side="BUY">
+<canvas id="stars" aria-hidden="true"></canvas>
+<div class="grid-floor" aria-hidden="true"></div>
+<div class="ticker" aria-hidden="true"><div id="tickerText"></div></div>
+
+<header>
+  <h1><span class="bolt">⚡</span> HYPERTRADE <small>COMMAND CENTER</small></h1>
+  <div class="clock"><span id="clock">--:--:--</span><small>IST</small></div>
+  <button id="sound" class="ghost" type="button">🔇 Sound off</button>
+  <button id="logout" class="ghost" type="button" hidden>Lock</button>
+</header>
+
+<form id="login" class="panel login" hidden>
+  <h2>🔐 Restricted Area</h2>
+  <input id="password" type="password" placeholder="Password" autocomplete="current-password" required>
+  <button class="launch">ENTER THE WAR ROOM</button>
+  <p id="loginError" class="error"></p>
+</form>
+
+<main id="app" hidden>
+  <section class="panel wide">
+    <h2>🛰️ Account Uplinks <span class="hint">click an offline account to log in to Zerodha (daily)</span></h2>
+    <div id="chips" class="chips"></div>
+  </section>
+
+  <section class="panel parent">
+    <h2>👑 Parent Account</h2>
+    <label>Account<select id="parent"></select></label>
+    <label>Parent lots<input id="parentLots" type="number" min="1" step="1" value="1"></label>
+  </section>
+
+  <section class="panel child">
+    <h2>🚀 Child Accounts</h2>
+    <label>Account<select id="child"></select></label>
+    <label>Lots for EACH child<input id="childLots" type="number" min="1" step="1" value="1"></label>
+  </section>
+
+  <section class="panel wide">
+    <h2>🎯 Target Contract</h2>
+    <div class="row">
+      <label>Segment<select id="exchange">
+        <option value="NFO">NSE F&amp;O (NFO)</option>
+        <option value="BFO">BSE F&amp;O (BFO)</option>
+        <option value="MCX">Commodity (MCX)</option>
+      </select></label>
+      <label class="grow">Search (e.g. nifty 25000 ce)<input id="search" autocomplete="off" spellcheck="false"></label>
+    </div>
+    <select id="contract" size="6" aria-label="Matching contracts"></select>
+    <p id="contractInfo" class="hint">Connect an account to load contracts.</p>
+
+    <div class="sides">
+      <button type="button" class="side buy on" data-side="BUY">▲ BUY</button>
+      <button type="button" class="side sell" data-side="SELL">▼ SELL</button>
+    </div>
+
+    <div class="row">
+      <label>Order type<select id="orderType"><option>MARKET</option><option>LIMIT</option><option>SL</option><option>SL-M</option></select></label>
+      <label>Product<select id="product"><option value="NRML">NRML (carry)</option><option value="MIS">MIS (intraday)</option></select></label>
+      <label>Validity<select id="validity"><option>DAY</option><option>IOC</option></select></label>
+      <label>Price<input id="price" type="number" min="0" step="any" disabled></label>
+      <label>Trigger<input id="trigger" type="number" min="0" step="any" disabled></label>
+    </div>
+
+    <div id="summary" class="summary">Select a contract</div>
+    <button id="fire" class="launch" type="button" disabled>🔥 EXECUTE ALL 🔥</button>
+    <p id="error" class="error" role="alert"></p>
+  </section>
+
+  <section class="panel wide">
+    <h2>📡 Mission Log</h2>
+    <div id="log" class="log"><p class="hint">No orders yet this session.</p></div>
+  </section>
+</main>
+
+<dialog id="confirm">
+  <h2>⚠️ Confirm Launch</h2>
+  <div id="confirmBody"></div>
+  <div class="row">
+    <button id="cancel" class="ghost" type="button">Abort</button>
+    <button id="go" class="launch" type="button">CONFIRM</button>
+  </div>
+</dialog>
+<div id="flash" aria-hidden="true"></div>
+<script src="/app.js"></script>
+</body>
+</html>

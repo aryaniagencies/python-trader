@@ -1,0 +1,20 @@
+{
+  "name": "zerodha-multi-trader",
+  "main": "src/entry.py",
+  "compatibility_date": "2026-12-19",
+  "compatibility_flags": ["python_workers"],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/auth/*"]
+  },
+  "durable_objects": { "bindings": [{ "name": "STORE", "class_name": "Store" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Store"] }],
+  "vars": {
+    // Public HTTPS address of relay/relay.py on your static-IP server
+    "RELAY_URL": "",
+    "KITE_API": "https://api.kite.trade",
+    "KITE_LOGIN": "https://kite.zerodha.com/connect/login"
+  },
+  "observability": { "enabled": true }
+}
