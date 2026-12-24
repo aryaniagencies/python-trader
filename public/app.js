@@ -90,7 +90,7 @@ function review() {
   pending = {
     request_id: crypto.randomUUID(), exchange: $("exchange").value, tradingsymbol: item.tradingsymbol, side,
     order_type: $("orderType").value, product: $("product").value, validity: $("validity").value,
-    price: $("price").value, trigger_price: $("trigger").value,
+    price: $("price").value, trigger_price: $("trigger").value, autoslice: $("autoslice").checked,
     parent_id: $("parent").value, parent_lots: Number($("parentLots").value), child_lots: Number($("childLots").value),
     child_ids: list.filter(l => l.role === "child").map(l => l.id)
   };

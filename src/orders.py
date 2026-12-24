@@ -51,6 +51,8 @@ def parse(body):
         if body.get(field) not in allowed:
             raise BadRequest(f"Invalid {field}")
 
+    if body.get("autoslice", False) not in (True, False):
+        raise BadRequest("Invalid autoslice")
     children = body.get("child_ids")
     if not isinstance(children, list) or len(set(map(str, children))) != len(children):
         raise BadRequest("Invalid child account list")
@@ -74,8 +76,9 @@ def build_form(order, instrument, lots, tag):
         "exchange": order["exchange"], "tradingsymbol": order["tradingsymbol"],
         "transaction_type": order["side"], "order_type": kind, "product": order["product"],
         "validity": order["validity"], "quantity": lots * lot_size, "tag": tag,
-        "autoslice": "true",  # split orders above the exchange freeze quantity
     }
+    if order.get("autoslice") is True:  # opt-in only: Zerodha rejects it on small quantities
+        form["autoslice"] = "true"
     if kind in ("LIMIT", "SL"):
         form["price"] = _price(order.get("price"), tick, "Price")
     if kind in ("SL", "SL-M"):

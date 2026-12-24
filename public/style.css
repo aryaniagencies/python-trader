@@ -65,3 +65,5 @@ dialog .row{flex-wrap:nowrap;align-items:center;margin-top:14px}
 @keyframes boom{0%{opacity:.75;background:radial-gradient(circle,#fff,var(--accent),transparent 70%)}100%{opacity:0;transform:scale(2)}}
 @media(max-width:700px){main{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+label.check{flex-direction:row;align-items:center;gap:10px;text-transform:none;letter-spacing:0;font-size:13px;flex:none}
+label.check input{width:auto}
