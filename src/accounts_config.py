@@ -6,10 +6,10 @@ user_id : Zerodha client ID. Login is rejected if a different account signs in.
 """
 
 ACCOUNTS = [
-    {"id": "PARENT1", "name": "Main Account", "role": "parent", "user_id": "AB1234"},
-    {"id": "CHILD1", "name": "Family Member 1", "role": "child", "user_id": "CD5678"},
-    {"id": "CHILD2", "name": "Family Member 2", "role": "child", "user_id": "EF9012"},
+    {"id": "PARENT1", "name": "Rama Subrahmanyam", "role": "parent", "user_id": "OH0093"},
+#    {"id": "CHILD1", "name": "Family Member 1", "role": "child", "user_id": "CD5678"},
 ]
 
 # Fat-finger guard: most lots allowed per account in one click.
-MAX_LOTS = 50
+MAX_LOTS = 100
+AUTOSLICE_MIN_QTY = 1000

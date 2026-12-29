@@ -18,6 +18,12 @@
   <button id="logout" class="ghost" type="button" hidden>Lock</button>
 </header>
 
+<nav id="tabs" class="tabs" hidden>
+  <a href="#trade" data-view="trade">⚡ Trade</a>
+  <a href="#orders" data-view="orders">📋 Orders <span id="ordersBadge" class="badge" hidden></span></a>
+  <a href="#positions" data-view="positions">📈 Positions <span id="positionsBadge" class="badge" hidden></span></a>
+</nav>
+
 <form id="login" class="panel login" hidden>
   <h2>🔐 Restricted Area</h2>
   <input id="password" type="password" placeholder="Password" autocomplete="current-password" required>
@@ -25,25 +31,25 @@
   <p id="loginError" class="error"></p>
 </form>
 
-<main id="app" hidden>
+<main id="app" hidden data-view="trade">
   <section class="panel wide">
     <h2>🛰️ Account Uplinks <span class="hint">click an offline account to log in to Zerodha (daily)</span></h2>
     <div id="chips" class="chips"></div>
   </section>
 
-  <section class="panel parent">
+  <section class="panel parent view v-trade">
     <h2>👑 Parent Account</h2>
     <label>Account<select id="parent"></select></label>
     <label>Parent lots<input id="parentLots" type="number" min="1" step="1" value="1"></label>
   </section>
 
-  <section class="panel child">
+  <section class="panel child view v-trade">
     <h2>🚀 Child Accounts</h2>
     <label>Account<select id="child"></select></label>
     <label>Lots for EACH child<input id="childLots" type="number" min="1" step="1" value="1"></label>
   </section>
 
-  <section class="panel wide">
+  <section class="panel wide view v-trade">
     <h2>🎯 Target Contract</h2>
     <div class="row">
       <label>Segment<select id="exchange">
@@ -69,21 +75,54 @@
       <label>Trigger<input id="trigger" type="number" min="0" step="any" disabled></label>
     </div>
 
-    <label class="check"><input id="autoslice" type="checkbox"> Auto-slice orders above the exchange freeze limit (leave off for normal sizes)</label>
+    <label class="check"><input id="autoslice" type="checkbox"> Auto-slice if above the exchange freeze limit (only sent for accounts with quantity of 1000 or more)</label>
 
     <div id="summary" class="summary">Select a contract</div>
-    <button id="fire" class="launch" type="button" disabled>🔥 EXECUTE ALL 🔥</button>
+    <div class="actions">
+      <button id="fire" class="launch" type="button" disabled>🔥 EXECUTE ALL 🔥</button>
+      <button id="addBasket" class="ghost big" type="button" disabled>➕ ADD TO BASKET</button>
+    </div>
     <p id="error" class="error" role="alert"></p>
   </section>
 
-  <section class="panel wide">
+  <section id="basketPanel" class="panel wide view v-trade" hidden>
+    <h2>🧺 Basket <span class="hint">BUY orders go first, then SELL orders. If a BUY fails, the SELLs are not sent.</span></h2>
+    <div id="basketList"></div>
+    <button id="fireBasket" class="launch" type="button">🚀 EXECUTE BASKET</button>
+  </section>
+
+  <section class="panel wide view v-trade">
     <h2>📡 Mission Log</h2>
     <div id="log" class="log"><p class="hint">No orders yet this session.</p></div>
+  </section>
+
+  <section class="panel wide view v-orders">
+    <h2>📋 Open Orders <span class="hint">only orders placed from this website · refreshes every 15 s</span></h2>
+    <div class="toolbar">
+      <button id="ordersRefresh" class="ghost" type="button">🔄 Refresh</button>
+      <button id="ordersModify" class="ghost" type="button" disabled>✏️ Modify selected</button>
+      <button id="ordersCancel" class="ghost danger" type="button" disabled>🛑 Cancel selected</button>
+      <span id="ordersInfo" class="hint"></span>
+    </div>
+    <div class="tablewrap"><table id="ordersTable"></table></div>
+    <div id="ordersResult" class="result"></div>
+  </section>
+
+  <section class="panel wide view v-positions">
+    <h2>📈 Open Positions <span class="hint">only what this website opened · refreshes every 15 s</span></h2>
+    <div class="toolbar">
+      <button id="positionsRefresh" class="ghost" type="button">🔄 Refresh</button>
+      <button id="positionsExit" class="ghost danger" type="button" disabled>🚪 Exit selected</button>
+      <button id="positionsConvert" class="ghost" type="button" disabled>🔁 Change product (MIS / NRML)</button>
+      <span id="positionsInfo" class="hint"></span>
+    </div>
+    <div class="tablewrap"><table id="positionsTable"></table></div>
+    <div id="positionsResult" class="result"></div>
   </section>
 </main>
 
 <dialog id="confirm">
-  <h2>⚠️ Confirm Launch</h2>
+  <h2 id="confirmTitle">⚠️ Confirm</h2>
   <div id="confirmBody"></div>
   <div class="row">
     <button id="cancel" class="ghost" type="button">Abort</button>

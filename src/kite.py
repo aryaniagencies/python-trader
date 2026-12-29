@@ -2,6 +2,7 @@
 import csv
 import hashlib
 import json
+import re
 from urllib.parse import urlencode
 
 from workers import fetch
@@ -51,19 +52,45 @@ async def orders(base, api_key, token):
     return _unwrap(*await _send(f"{base}/orders", headers=auth(api_key, token)))
 
 
-async def place_order(env, api_key, token, form):
-    """Orders must leave from a registered static IP, so they go through the relay."""
+async def positions(base, api_key, token):
+    return _unwrap(*await _send(f"{base}/portfolio/positions", headers=auth(api_key, token)))
+
+
+async def _order_call(env, api_key, token, method, path, form=None):
+    """Everything that places, changes or cancels orders must leave from the registered static IP."""
     base, headers = env.KITE_API, auth(api_key, token)
     relay = (getattr(env, "RELAY_URL", "") or "").rstrip("/")
     if relay:
         base, headers = relay, {**headers, "X-Relay-Secret": env.RELAY_SECRET}
     elif base == REAL_API and getattr(env, "DIRECT_ORDERS", "") != "yes":  # "yes": host has the static IP
-        raise KiteError("RELAY_URL is not set, so Zerodha would reject this order (static IP rule)", "Config")
-    status, text = await _send(f"{base}/orders/regular", "POST", headers, form)
-    # A gateway failure means we cannot know whether the exchange got the order.
+        raise KiteError("RELAY_URL is not set, so Zerodha would reject this (static IP rule)", "Config")
+    status, text = await _send(base + path, method, headers, form)
+    # A gateway failure means we cannot know whether the exchange got it.
     if status >= 500:
         raise KiteError(f"HTTP {status} from order path", "Unknown", status)
     return _unwrap(status, text)
+
+
+def _order_path(variety, order_id):
+    if variety not in ("regular", "amo") or not re.fullmatch(r"[0-9]{1,25}", str(order_id)):
+        raise KiteError("Bad order reference", "Config")
+    return f"/orders/{variety}/{order_id}"
+
+
+async def place_order(env, api_key, token, form):
+    return await _order_call(env, api_key, token, "POST", "/orders/regular", form)
+
+
+async def modify_order(env, api_key, token, variety, order_id, form):
+    return await _order_call(env, api_key, token, "PUT", _order_path(variety, order_id), form)
+
+
+async def cancel_order(env, api_key, token, variety, order_id):
+    return await _order_call(env, api_key, token, "DELETE", _order_path(variety, order_id))
+
+
+async def convert_position(env, api_key, token, form):
+    return await _order_call(env, api_key, token, "PUT", "/portfolio/positions", form)
 
 
 _cache = {}  # (exchange, day) -> CSV text, reused while this isolate is warm

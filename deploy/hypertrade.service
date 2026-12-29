@@ -5,13 +5,13 @@ Wants=network-online.target
 
 [Service]
 User=hypertrade
-WorkingDirectory=/opt/server
+WorkingDirectory=/opt/zerodha-multi-trader
 ExecStart=/usr/bin/python3 -u tools/server.py
 Restart=always
 NoNewPrivileges=true
-ProtectSystem=no
-ProtectHome=no
-ReadWritePaths=/opt/server/data
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/zerodha-multi-trader/data
 
 [Install]
 WantedBy=multi-user.target

@@ -67,3 +67,35 @@ dialog .row{flex-wrap:nowrap;align-items:center;margin-top:14px}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 label.check{flex-direction:row;align-items:center;gap:10px;text-transform:none;letter-spacing:0;font-size:13px;flex:none}
 label.check input{width:auto}
+
+/* ---- tabs, basket, orders and positions ---- */
+.view{display:none}
+main[data-view=trade] .v-trade,main[data-view=orders] .v-orders,main[data-view=positions] .v-positions{display:block}
+.tabs{display:flex;gap:10px;max-width:1100px;margin:0 auto 14px;padding:0 16px;flex-wrap:wrap}
+.tabs a{padding:10px 22px;border-radius:99px;border:1px solid #ffffff33;color:var(--text);text-decoration:none;font-weight:800;letter-spacing:2px;text-transform:uppercase;font-size:13px;background:#0d0a24cc}
+.tabs a.on{background:linear-gradient(90deg,var(--cyan),var(--pink));color:#05030f;border-color:transparent;box-shadow:0 0 22px #ff2bd666}
+.badge{display:inline-block;min-width:20px;padding:1px 7px;border-radius:99px;background:var(--gold);color:#05030f;font-size:12px;text-align:center}
+.actions{display:flex;gap:12px;align-items:stretch;flex-wrap:wrap}
+.actions .launch{flex:3 1 260px;width:auto}
+.ghost.big{flex:1 1 180px;font-weight:800;letter-spacing:1px;border-color:var(--cyan);color:var(--cyan)}
+.ghost.big:disabled{opacity:.35;cursor:not-allowed}
+.ghost.danger{border-color:var(--red);color:#ff8095}
+.ghost:disabled{opacity:.35;cursor:not-allowed}
+.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.tablewrap{overflow-x:auto}
+.tablewrap table{min-width:640px}
+th{color:#aab2e8;font-weight:600;text-transform:uppercase;font-size:11px;letter-spacing:1px;white-space:nowrap}
+td input[type=checkbox]{width:20px;height:20px}
+td input[type=number]{width:84px;padding:6px;font-size:14px}
+td.num,th.num{text-align:right}
+.BUY,.long,.up{color:#00ffa3}.SELL,.short,.down{color:var(--red)}
+.done{color:#00ffa3}.skipped{color:#8b93c9}
+.basket-item{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:10px 12px;margin-bottom:8px;border-radius:10px;border:1px solid #ffffff22;background:#ffffff08;font:600 13px monospace;overflow-wrap:anywhere}
+.basket-item button{flex:none}
+.result{margin-top:14px}
+.result h3{margin:0 0 8px;font-size:13px;letter-spacing:2px;text-transform:uppercase;color:var(--cyan)}
+.empty{padding:18px;text-align:center;color:#8b93c9}
+.pre{white-space:pre-line}
+caption.empty{caption-side:top;width:100%}
+.result{overflow-x:auto}
+.error{overflow-wrap:anywhere}

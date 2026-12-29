@@ -3,8 +3,10 @@
 
 The server's public IP must be the static IP registered with Zerodha. Orders go out directly (no relay).
 Needs config/secrets.json with PUBLIC_URL added, and an HTTPS proxy (e.g. Caddy) in front.
+For testing on your own machine:  python3 tools/server.py --local   (REAL orders, no domain needed)
 """
-import asyncio, json, os, pathlib, sys, threading, types, urllib.error, urllib.request
+import asyncio, json, os, pathlib, sys, threading, time, types, urllib.error, urllib.request
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -50,14 +52,20 @@ import entry  # noqa: E402
 class Storage(dict):
     """Key/value store, saved to disk so tokens and the double-submit guard survive restarts."""
 
-    def __init__(self, path=None):
-        self.path = path
+    def __init__(self, path=None, log_path=None):
+        self.path, self.log_path = path, log_path
         super().__init__(json.loads(path.read_text()) if path and path.exists() else {})
 
     async def get(self, key):
         return dict.get(self, key)
 
     async def put(self, key, value):
+        if key.startswith("log:"):  # the trade log is a plain file: one JSON line per event
+            if self.log_path:
+                fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a") as f:
+                    f.write(value + "\n")
+            return
         self[key] = value
         if self.path:
             temp = self.path.with_suffix(".tmp")
@@ -66,12 +74,25 @@ class Storage(dict):
             os.replace(temp, self.path)
 
 
-def serve(settings, public_url, port, store_path=None):
-    store = entry.Store(types.SimpleNamespace(storage=Storage(store_path)))
+def serve(settings, public_url, port, store_path=None, log_path=None):
+    store = entry.Store(types.SimpleNamespace(storage=Storage(store_path, log_path)))
     env = types.SimpleNamespace(**settings)
     env.STORE = types.SimpleNamespace(idFromName=lambda name: name, get=lambda _id: store)
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
+
+    def watch_fills():  # notices fills (and records them in the log) even when nobody has the page open
+        ist = timezone(timedelta(hours=5, minutes=30))
+        while True:
+            time.sleep(45)
+            now = datetime.now(ist)
+            if now.weekday() < 5 and 8 <= now.hour <= 23:
+                try:
+                    asyncio.run_coroutine_threadsafe(entry.Default(env=env).sync_all(), loop).result(timeout=90)
+                except Exception as e:
+                    print("background sync failed:", type(e).__name__, e)
+
+    threading.Thread(target=watch_fills, daemon=True).start()
     static = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
               "/style.css": ("style.css", "text/css")}
     security = {"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'",
@@ -124,13 +145,14 @@ def serve(settings, public_url, port, store_path=None):
 
 if __name__ == "__main__":
     config = json.loads((ROOT / "config/secrets.json").read_text())
-    public = str(config.get("PUBLIC_URL", "")).rstrip("/")
-    if not public.startswith("https://"):
+    local = "--local" in sys.argv  # real Zerodha, opened only from this machine over plain http
+    public = "http://127.0.0.1:8788" if local else str(config.get("PUBLIC_URL", "")).rstrip("/")
+    if not local and not public.startswith("https://"):
         raise SystemExit('Add "PUBLIC_URL": "https://your.domain" to config/secrets.json')
     if any(str(v).startswith("change-me") for v in config.values()):
         raise SystemExit("Replace the change-me values in config/secrets.json")
     settings = {"KITE_API": "https://api.kite.trade", "KITE_LOGIN": "https://kite.zerodha.com/connect/login",
                 **config, "RELAY_URL": "", "DIRECT_ORDERS": "yes"}
     (ROOT / "data").mkdir(mode=0o700, exist_ok=True)
-    print(f"LIVE: {public}  (listening on 127.0.0.1:8788)")
-    serve(settings, public, 8788, ROOT / "data/store.json")
+    print(f"LIVE: {public}  (listening on 127.0.0.1:8788)  trade log: {ROOT / 'data/trades.jsonl'}")
+    serve(settings, public, 8788, ROOT / "data/store.json", ROOT / "data/trades.jsonl")

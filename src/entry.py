@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import hashlib
 import hmac
 import json
@@ -16,6 +17,7 @@ from accounts_config import ACCOUNTS, MAX_LOTS
 IST = timezone(timedelta(hours=5, minutes=30))
 SESSION_SECONDS = 10 * 3600
 NO_STORE = {"Cache-Control": "no-store"}
+GAP = 0.12  # seconds between orders of ONE account: Kite allows 10 orders/second per account
 
 
 def trading_day():
@@ -24,7 +26,8 @@ def trading_day():
 
 
 class Store(DurableObject):
-    """One strongly consistent store: daily tokens, double-click guard, login throttle."""
+    """One strongly consistent store: daily tokens, double-click guard, login throttle,
+    the trade log, and the ledger of what THIS website opened (so it never touches other positions)."""
 
     async def set_token(self, account_id, day, token):
         await self.ctx.storage.put(f"token:{account_id}", f"{day}|{token}")
@@ -49,6 +52,50 @@ class Store(DurableObject):
             start, count = now, 0
         await self.ctx.storage.put(f"login:{ip}", f"{start}|{count + 1}")
         return count < 10
+
+    async def log(self, line):
+        await self.ctx.storage.put(f"log:{time.time_ns()}-{secrets.token_hex(2)}", line)
+
+    async def _ledger(self, account_id):
+        raw = await self.ctx.storage.get(f"ledger:{account_id}")
+        return json.loads(str(raw)) if raw else {}
+
+    async def _save_ledger(self, account_id, ledger):
+        await self.ctx.storage.put(f"ledger:{account_id}", json.dumps(ledger))
+
+    async def apply_fills(self, account_id, fills_json):
+        """Count each fill exactly once. Returns the NEW fills, so the caller can log them."""
+        ledger, events = await self._ledger(account_id), []
+        for f in json.loads(fills_json):
+            key = f"fill:{account_id}:{f['order_id']}"
+            delta = int(f["filled"]) - int(str(await self.ctx.storage.get(key) or 0))
+            if delta <= 0:
+                continue
+            k = orders.ledger_key(f["exchange"], f["tradingsymbol"], f["product"])
+            ledger[k] = ledger.get(k, 0) + (delta if f["side"] == "BUY" else -delta)
+            await self.ctx.storage.put(key, str(int(f["filled"])))
+            events.append({**f, "new_quantity": delta})
+        if events:
+            await self._save_ledger(account_id, ledger)
+        return json.dumps(events)
+
+    async def reconcile(self, account_id, live_json):
+        """Never claim more than the broker really holds: closed or shrunk elsewhere, we follow."""
+        live, ledger, kept = json.loads(live_json), await self._ledger(account_id), {}
+        for k, q in ledger.items():
+            now = live.get(k, 0)
+            if q and now and (q > 0) == (now > 0):
+                kept[k] = q if abs(q) <= abs(now) else now
+        if kept != ledger:
+            await self._save_ledger(account_id, kept)
+        return json.dumps(kept)
+
+    async def move_ledger(self, account_id, old_key, new_key, quantity):
+        ledger = await self._ledger(account_id)
+        ledger[old_key] = ledger.get(old_key, 0) - quantity
+        ledger[new_key] = ledger.get(new_key, 0) + quantity
+        await self._save_ledger(account_id, {k: v for k, v in ledger.items() if v})
+        return True
 
 
 def reply(data, status=200, headers=None):
@@ -87,6 +134,16 @@ class Default(WorkerEntrypoint):
     async def token(self, account_id):
         return str(await self.store().get_token(account_id, trading_day()) or "")
 
+    async def log(self, event, **fields):
+        """Trade log: one JSON line per event. Printed too, so it also lands in journalctl / Workers logs."""
+        line = json.dumps({"time": datetime.now(IST).isoformat(timespec="seconds"), "event": event, **fields},
+                          separators=(",", ":"), default=str)
+        print("TRADELOG", line)
+        try:
+            await self.store().log(line)
+        except Exception as e:  # a logging problem must never stop trading
+            print("trade log write failed:", type(e).__name__, e)
+
     # ---------- router ----------
     async def fetch(self, request):
         url = urlparse(request.url)
@@ -111,13 +168,20 @@ class Default(WorkerEntrypoint):
                     return await self.instruments(query.get("exchange", [""])[0])
                 if path == "/api/status":
                     return await self.status(query.get("tag", [""])[0], query.get("ids", [""])[0])
+                if path == "/api/orders":
+                    return await self.open_orders()
+                if path == "/api/positions":
+                    return await self.open_positions()
                 if path == "/auth/start":
                     return self.auth_start(query.get("account", [""])[0])
                 if path == "/auth/callback":
                     return await self.auth_callback(query)
             elif request.method == "POST":
-                if path == "/api/execute":
-                    return await self.execute(json.loads(await request.text()))
+                routes = {"/api/execute": self.execute, "/api/orders/modify": self.modify_orders,
+                          "/api/orders/cancel": self.cancel_orders, "/api/positions/exit": self.exit_positions,
+                          "/api/positions/convert": self.convert_positions}
+                if path in routes:
+                    return await routes[path](json.loads(await request.text()))
                 if path == "/api/logout":
                     return reply({"ok": True}, headers={"Set-Cookie": "session=; Max-Age=0; Path=/"})
             return reply({"error": "Not found"}, 404)
@@ -131,7 +195,7 @@ class Default(WorkerEntrypoint):
             print("unhandled", type(e).__name__, e)
             return reply({"error": "Server error. Check Zerodha order book before retrying any order."}, 500)
 
-    # ---------- routes ----------
+    # ---------- login / accounts ----------
     async def login(self, request, secure):
         ip = request.headers.get("CF-Connecting-IP") or "local"
         if not await self.store().login_allowed(ip, int(time.time())):
@@ -163,6 +227,7 @@ class Default(WorkerEntrypoint):
         await self.store().set_token(acc["id"], trading_day(), data["access_token"])
         return redirect("/")
 
+    # ---------- instruments ----------
     async def _instrument_file(self, exchange):
         if exchange not in kite.EXCHANGES:
             raise orders.BadRequest("Unknown exchange")
@@ -176,57 +241,305 @@ class Default(WorkerEntrypoint):
     async def instruments(self, exchange):
         return Response(await self._instrument_file(exchange), headers={"Content-Type": "text/csv", **NO_STORE})
 
-    async def execute(self, body):
-        order = orders.parse(body)
-        instrument = kite.find_instrument(await self._instrument_file(order["exchange"]), order["tradingsymbol"])
-        if not instrument:
-            raise orders.BadRequest("Contract not found on this exchange")
+    async def _instrument(self, exchange, symbol):
+        row = kite.find_instrument(await self._instrument_file(exchange), symbol)
+        if not row:
+            raise orders.BadRequest(f"Contract not found: {symbol}")
+        return row
 
-        # Pre-flight: prepare EVERY leg before sending ANY order.
-        tag = "MT" + secrets.token_hex(6)
-        legs, offline = [], []
-        for account_id, lots in order["legs"]:
-            token = await self.token(account_id)
-            if not token:
-                offline.append(account_id)
-                continue
-            legs.append((account_id, self.keys(account_id)[0], token, orders.build_form(order, instrument, lots, tag)))
-        if offline:
-            raise orders.BadRequest("Nothing was sent. Not connected: " + ", ".join(offline))
-        if not await self.store().claim(order["request_id"]):
-            return reply({"error": "This batch was already submitted. Check the order book."}, 409)
+    async def _lot_size(self, exchange, symbol):
+        try:
+            return int((await self._instrument(exchange, symbol))["lot_size"])
+        except (orders.BadRequest, kite.KiteError, ValueError, KeyError):
+            return None
 
-        async def fire(account_id, key, token, form):
-            row = {"account": account_id, "quantity": form["quantity"], "order_ids": [], "message": ""}
+    # ---------- order book + ledger ----------
+    async def book(self, account_id):
+        """Fetch the order book, record new fills of OUR orders (ledger + log), return our orders.
+        Returns None when the account is not connected."""
+        token = await self.token(account_id)
+        if not token:
+            return None
+        rows = await kite.orders(self.env.KITE_API, self.keys(account_id)[0], token)
+        mine = [o for o in rows if orders.is_ours(o)]
+        fills = [{"order_id": str(o["order_id"]), "filled": int(o.get("filled_quantity") or 0),
+                  "average_price": o.get("average_price"), "exchange": o["exchange"],
+                  "tradingsymbol": o["tradingsymbol"], "product": o["product"], "side": o["transaction_type"],
+                  "status": o.get("status"), "tag": o.get("tag")}
+                 for o in mine if int(o.get("filled_quantity") or 0) > 0]
+        if fills:
+            for event in json.loads(await self.store().apply_fills(account_id, json.dumps(fills))):
+                await self.log("FILL", account=account_id, **event)
+        return mine
+
+    async def _safe_book(self, account_id):
+        try:
+            return account_id, await self.book(account_id), None
+        except kite.KiteError as e:
+            return account_id, None, str(e)
+
+    async def sync_all(self):
+        """Used by the background timer on a Linux server so fills are noticed without anyone watching."""
+        for a in ACCOUNTS:
             try:
-                row["state"], row["order_ids"], row["message"] = orders.read_result(
-                    await kite.place_order(self.env, key, token, form))
-            except kite.KiteError as e:
-                row["state"] = "unknown" if e.kind in ("Unknown", "BadReply") else "failed"
-                row["message"] = str(e)
-            except Exception as e:  # network drop: the order may or may not exist. Never auto-retry.
-                row["state"], row["message"] = "unknown", f"{type(e).__name__}: check order book"
-            return row
-
-        results = await asyncio.gather(*(fire(*leg) for leg in legs))
-        print("batch", tag, order["side"], order["tradingsymbol"],
-              [(r["account"], r["quantity"], r["state"]) for r in results])
-        return reply({"tag": tag, "results": results})
+                await self.book(a["id"])
+            except Exception as e:
+                print("sync failed", a["id"], type(e).__name__, e)
 
     async def status(self, tag, ids):
         """'Placed' only means accepted. This reports COMPLETE / REJECTED / OPEN per order."""
+        wanted = [i for i in ids.split(",") if i]
+        for i in wanted:
+            orders.account(i)
         found = []
-        for account_id in [i for i in ids.split(",") if i]:
-            orders.account(account_id)
-            token = await self.token(account_id)
-            if not token:
-                continue
-            try:
-                book = await kite.orders(self.env.KITE_API, self.keys(account_id)[0], token)
-            except kite.KiteError as e:
-                found.append({"account": account_id, "status": "CHECK FAILED", "message": str(e)})
-                continue
-            found += [{"account": account_id, "status": o.get("status"), "filled": o.get("filled_quantity"),
-                       "quantity": o.get("quantity"), "message": o.get("status_message") or ""}
-                      for o in book if o.get("tag") == tag]
+        for account_id, mine, err in await asyncio.gather(*(self._safe_book(i) for i in wanted)):
+            if err:
+                found.append({"account": account_id, "status": "CHECK FAILED", "message": err})
+            for o in mine or []:
+                if o.get("tag") == tag:
+                    found.append({"account": account_id, "status": o.get("status"), "filled": o.get("filled_quantity"),
+                                  "quantity": o.get("quantity"), "message": o.get("status_message") or "",
+                                  "tradingsymbol": o.get("tradingsymbol"), "side": o.get("transaction_type")})
         return reply({"orders": found})
+
+    # ---------- running a batch of calls ----------
+    async def _batch(self, event, jobs):
+        """Run jobs together. Jobs for the same account start GAP seconds apart (broker rate limit).
+        A job: account, info (shown to the user), extra (log only), call, read, after (optional)."""
+        counts, tasks = {}, []
+
+        async def run(job, delay):
+            if delay:
+                await asyncio.sleep(delay)
+            row = {"account": job["account"], **job["info"], "order_ids": [], "message": ""}
+            try:
+                row["state"], row["order_ids"], row["message"] = job["read"](await job["call"]())
+                if job.get("after"):
+                    await job["after"]()
+            except kite.KiteError as e:
+                row["state"] = "unknown" if e.kind in ("Unknown", "BadReply") else "failed"
+                row["message"] = str(e)
+            except Exception as e:  # network drop: it may or may not have happened. Never auto-retry.
+                row["state"], row["message"] = "unknown", f"{type(e).__name__}: check order book"
+            await self.log(event, **row, **job.get("extra", {}))
+            return row
+
+        for job in jobs:
+            n = counts.get(job["account"], 0)
+            counts[job["account"]] = n + 1
+            tasks.append(run(job, GAP * n))
+        return list(await asyncio.gather(*tasks))
+
+    def _order_job(self, account_id, key, token, form, **extra):
+        return {"account": account_id, "info": {"tradingsymbol": form["tradingsymbol"],
+                                                "side": form["transaction_type"], "quantity": form["quantity"]},
+                "extra": {"tag": form["tag"], "order_type": form["order_type"], "product": form["product"],
+                          "price": form.get("price"), "trigger_price": form.get("trigger_price"), **extra},
+                "call": functools.partial(kite.place_order, self.env, key, token, form), "read": orders.read_result}
+
+    # ---------- place orders (one order or a basket) ----------
+    async def execute(self, body):
+        items = orders.parse_basket(body)
+        tag = "MT" + secrets.token_hex(6)
+        legs, offline = [], set()
+        for it in items:  # Pre-flight: prepare EVERY leg of EVERY order before sending ANY.
+            instrument = await self._instrument(it["exchange"], it["tradingsymbol"])
+            for account_id, lots in it["legs"]:
+                token = await self.token(account_id)
+                if not token:
+                    offline.add(account_id)
+                    continue
+                form = orders.build_form(it, instrument, lots, tag)
+                legs.append((it["side"], self._order_job(account_id, self.keys(account_id)[0], token, form,
+                                                         lots=lots)))
+        if offline:
+            raise orders.BadRequest("Nothing was sent. Not connected: " + ", ".join(sorted(offline)))
+        if not await self.store().claim(items[0]["request_id"]):
+            return reply({"error": "This batch was already submitted. Check the order book."}, 409)
+
+        # BUY legs first (hedges lower the margin needed), then SELL legs. If any BUY leg did not go
+        # through, the SELL legs are NOT sent, so you are never left with an unhedged short.
+        results = []
+        for side in ("BUY", "SELL"):
+            wave = [job for s, job in legs if s == side]
+            if not wave:
+                continue
+            if results and any(r["state"] != "placed" for r in results):
+                for job in wave:
+                    row = {"account": job["account"], **job["info"], "order_ids": [], "state": "skipped",
+                           "message": "Not sent: a BUY leg did not go through"}
+                    await self.log("ORDER", **row, **job["extra"])
+                    results.append(row)
+                continue
+            results += await self._batch("ORDER", wave)
+        return reply({"tag": tag, "results": results})
+
+    # ---------- open orders: list, modify, cancel ----------
+    async def open_orders(self):
+        rows, problems = [], []
+        for account_id, mine, err in await asyncio.gather(*(self._safe_book(a["id"]) for a in ACCOUNTS)):
+            if err:
+                problems.append(f"{account_id}: {err}")
+            for o in mine or []:
+                if o.get("status") in orders.OPEN_STATUSES:
+                    rows.append({"account": account_id, "order_id": str(o["order_id"]), "exchange": o["exchange"],
+                                 "tradingsymbol": o["tradingsymbol"], "side": o["transaction_type"],
+                                 "product": o["product"], "order_type": o["order_type"],
+                                 "quantity": o["quantity"], "filled": o.get("filled_quantity") or 0,
+                                 "price": o.get("price"), "trigger_price": o.get("trigger_price"),
+                                 "status": o["status"], "time": o.get("order_timestamp")})
+        rows.sort(key=lambda r: str(r["time"]), reverse=True)
+        return reply({"orders": rows, "problems": problems})
+
+    async def _find_open(self, targets):
+        """Every selected order must still be open and ours, or NOTHING is changed."""
+        wanted = {}
+        for account_id, order_id in targets:
+            wanted.setdefault(account_id, []).append(order_id)
+        found, problems = {}, []
+        for account_id, mine, err in await asyncio.gather(*(self._safe_book(a) for a in wanted)):
+            if err or mine is None:
+                problems.append(f"{account_id}: {err or 'not connected'}")
+                continue
+            index = {str(o["order_id"]): o for o in mine}
+            for order_id in wanted[account_id]:
+                o = index.get(order_id)
+                if o and o.get("status") in orders.OPEN_STATUSES:
+                    found[(account_id, order_id)] = o
+                else:
+                    problems.append(f"{account_id} order {order_id} is not an open order from this website")
+        if problems:
+            raise orders.BadRequest("Nothing was changed. " + "; ".join(problems))
+        return found
+
+    def _change_job(self, account_id, o, call, **extra):
+        return {"account": account_id,
+                "info": {"order_id": str(o["order_id"]), "tradingsymbol": o["tradingsymbol"],
+                         "side": o["transaction_type"], "quantity": o["quantity"]},
+                "extra": {"old_price": o.get("price"), "old_trigger_price": o.get("trigger_price"),
+                          "old_quantity": o["quantity"], **extra},
+                "call": call, "read": orders.read_done}
+
+    async def modify_orders(self, body):
+        targets, changes = orders.parse_modify(body)
+        found = await self._find_open(targets)
+        jobs = []
+        for account_id, order_id in targets:
+            o = found[(account_id, order_id)]
+            instrument = (await self._instrument(o["exchange"], o["tradingsymbol"])
+                          if changes["price"] or changes["trigger_price"] or changes["lots"] else None)
+            form = orders.modify_form(o, changes, instrument)
+            call = functools.partial(kite.modify_order, self.env, self.keys(account_id)[0],
+                                     await self.token(account_id), o.get("variety") or "regular", order_id, form)
+            jobs.append(self._change_job(account_id, o, call, change=form))
+        return reply({"results": await self._batch("MODIFY", jobs)})
+
+    async def cancel_orders(self, body):
+        targets = orders.parse_targets(body)
+        found = await self._find_open(targets)
+        jobs = []
+        for account_id, order_id in targets:
+            o = found[(account_id, order_id)]
+            call = functools.partial(kite.cancel_order, self.env, self.keys(account_id)[0],
+                                     await self.token(account_id), o.get("variety") or "regular", order_id)
+            jobs.append(self._change_job(account_id, o, call))
+        return reply({"results": await self._batch("CANCEL", jobs)})
+
+    # ---------- positions opened by this website ----------
+    async def _effective(self, account_ids):
+        """What this website may touch: its own ledger, capped by what the broker really shows."""
+        out, problems = {}, []
+
+        async def one(account_id):
+            try:
+                if await self.book(account_id) is None:  # also records any new fills first
+                    return
+                data = await kite.positions(self.env.KITE_API, self.keys(account_id)[0], await self.token(account_id))
+            except kite.KiteError as e:
+                problems.append(f"{account_id}: {e}")
+                return
+            live, rows = {}, {}
+            for r in data.get("net", []):
+                if int(r.get("quantity") or 0):
+                    k = orders.ledger_key(r["exchange"], r["tradingsymbol"], r["product"])
+                    live[k], rows[k] = int(r["quantity"]), r
+            for k, q in json.loads(await self.store().reconcile(account_id, json.dumps(live))).items():
+                r = rows[k]
+                out[(account_id, k)] = {
+                    "account": account_id, "exchange": r["exchange"], "tradingsymbol": r["tradingsymbol"],
+                    "product": r["product"], "quantity": q, "average_price": r.get("average_price"),
+                    "last_price": r.get("last_price"),
+                    "position_type": "overnight" if int(r.get("overnight_quantity") or 0) else "day"}
+
+        await asyncio.gather(*(one(a) for a in account_ids))
+        return out, problems
+
+    async def open_positions(self):
+        eff, problems = await self._effective([a["id"] for a in ACCOUNTS])
+        rows = []
+        for row in eff.values():
+            lot = await self._lot_size(row["exchange"], row["tradingsymbol"])
+            qty = row["quantity"]
+            avg, ltp = float(row["average_price"] or 0), float(row["last_price"] or 0)
+            rows.append({**row, "lot_size": lot,
+                         "lots": abs(qty) // lot if lot and abs(qty) % lot == 0 else None,
+                         "pnl": round((ltp - avg) * qty, 2)})
+        rows.sort(key=lambda r: (r["tradingsymbol"], r["account"]))
+        return reply({"positions": rows, "problems": problems})
+
+    async def exit_positions(self, body):
+        request = orders.parse_exits(body)
+        eff, problems = await self._effective(sorted({i["account"] for i in request["items"]}))
+        if problems:
+            raise orders.BadRequest("Nothing was sent. " + "; ".join(problems))
+        tag, jobs = "MT" + secrets.token_hex(6), []
+        for it in request["items"]:
+            row = eff.get((it["account"], orders.ledger_key(it["exchange"], it["tradingsymbol"], it["product"])))
+            if not row:
+                raise orders.BadRequest(f"Nothing was sent. {it['tradingsymbol']} is not an open website position "
+                                        f"on {it['account']} any more")
+            have = abs(row["quantity"])
+            quantity = have
+            if it["lots"] is not None:
+                lot = await self._lot_size(it["exchange"], it["tradingsymbol"])
+                if not lot:
+                    raise orders.BadRequest("Lot size unavailable. Exit the whole position instead")
+                quantity = it["lots"] * lot
+                if quantity > have:
+                    raise orders.BadRequest(f"Nothing was sent. {it['tradingsymbol']} on {it['account']} has only "
+                                            f"{have // lot} lot(s) open")
+            form = orders.exit_form(row, quantity, tag)
+            jobs.append(self._order_job(it["account"], self.keys(it["account"])[0], await self.token(it["account"]),
+                                        form, reason="exit"))
+        if not await self.store().claim(request["request_id"]):
+            return reply({"error": "This exit was already submitted. Check the order book."}, 409)
+        return reply({"tag": tag, "results": await self._batch("EXIT", jobs)})
+
+    async def convert_positions(self, body):
+        items = orders.parse_converts(body)
+        eff, problems = await self._effective(sorted({i["account"] for i in items}))
+        if problems:
+            raise orders.BadRequest("Nothing was changed. " + "; ".join(problems))
+        jobs = []
+        for it in items:
+            old_key = orders.ledger_key(it["exchange"], it["tradingsymbol"], it["product"])
+            row = eff.get((it["account"], old_key))
+            if not row:
+                raise orders.BadRequest(f"Nothing was changed. {it['tradingsymbol']} is not an open website "
+                                        f"position on {it['account']} any more")
+            form = {"exchange": it["exchange"], "tradingsymbol": it["tradingsymbol"],
+                    "transaction_type": "BUY" if row["quantity"] > 0 else "SELL",
+                    "position_type": row["position_type"], "quantity": abs(row["quantity"]),
+                    "old_product": it["product"], "new_product": it["new_product"]}
+            new_key = orders.ledger_key(it["exchange"], it["tradingsymbol"], it["new_product"])
+            jobs.append({
+                "account": it["account"],
+                "info": {"tradingsymbol": it["tradingsymbol"], "side": form["transaction_type"],
+                         "quantity": form["quantity"]},
+                "extra": {"from_product": it["product"], "to_product": it["new_product"]},
+                "call": functools.partial(kite.convert_position, self.env, self.keys(it["account"])[0],
+                                          await self.token(it["account"]), form),
+                "read": orders.read_done,
+                "after": functools.partial(self.store().move_ledger, it["account"], old_key, new_key,
+                                           row["quantity"])})
+        return reply({"results": await self._batch("CONVERT", jobs)})
