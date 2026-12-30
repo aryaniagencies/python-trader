@@ -17,6 +17,9 @@ class Response:
     def __init__(self, body="", status=200, headers=None):
         self.body, self.status, self.headers = body, status, headers or {}
 
+    async def text(self):  # the real Workers Response has this too
+        return self.body
+
 
 class _Fetched:
     def __init__(self, status, body):

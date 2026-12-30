@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from workers import DurableObject, Response, WorkerEntrypoint
 
+import broadcast
 import kite
 import orders
 from accounts_config import ACCOUNTS, MAX_LOTS
@@ -63,9 +64,20 @@ class Store(DurableObject):
     async def _save_ledger(self, account_id, ledger):
         await self.ctx.storage.put(f"ledger:{account_id}", json.dumps(ledger))
 
+    async def _tags(self, account_id):
+        raw = await self.ctx.storage.get(f"tags:{account_id}")
+        return json.loads(str(raw)) if raw else {}
+
+    async def _save_tags(self, account_id, tags):
+        await self.ctx.storage.put(f"tags:{account_id}", json.dumps(tags))
+
+    async def get_tags(self, account_id):
+        """Which batches (one click of EXECUTE each) opened every open position: {ledger key: [tags]}."""
+        return json.dumps(await self._tags(account_id))
+
     async def apply_fills(self, account_id, fills_json):
         """Count each fill exactly once. Returns the NEW fills, so the caller can log them."""
-        ledger, events = await self._ledger(account_id), []
+        ledger, events, tags = await self._ledger(account_id), [], None
         for f in json.loads(fills_json):
             key = f"fill:{account_id}:{f['order_id']}"
             delta = int(f["filled"]) - int(str(await self.ctx.storage.get(key) or 0))
@@ -73,10 +85,17 @@ class Store(DurableObject):
                 continue
             k = orders.ledger_key(f["exchange"], f["tradingsymbol"], f["product"])
             ledger[k] = ledger.get(k, 0) + (delta if f["side"] == "BUY" else -delta)
+            tag = str(f.get("tag") or "")
+            if tag and not tag.startswith("MTX"):  # MTX = exit orders: they close a position, not open it
+                tags = tags if tags is not None else await self._tags(account_id)
+                if tag not in tags.setdefault(k, []):
+                    tags[k].append(tag)
             await self.ctx.storage.put(key, str(int(f["filled"])))
             events.append({**f, "new_quantity": delta})
         if events:
             await self._save_ledger(account_id, ledger)
+        if tags is not None:
+            await self._save_tags(account_id, tags)
         return json.dumps(events)
 
     async def reconcile(self, account_id, live_json):
@@ -88,6 +107,10 @@ class Store(DurableObject):
                 kept[k] = q if abs(q) <= abs(now) else now
         if kept != ledger:
             await self._save_ledger(account_id, kept)
+        tags = await self._tags(account_id)
+        pruned = {k: v for k, v in tags.items() if k in kept}
+        if pruned != tags:
+            await self._save_tags(account_id, pruned)
         return json.dumps(kept)
 
     async def move_ledger(self, account_id, old_key, new_key, quantity):
@@ -95,12 +118,45 @@ class Store(DurableObject):
         ledger[old_key] = ledger.get(old_key, 0) - quantity
         ledger[new_key] = ledger.get(new_key, 0) + quantity
         await self._save_ledger(account_id, {k: v for k, v in ledger.items() if v})
+        tags = await self._tags(account_id)
+        moved = tags.pop(old_key, None)
+        if moved:
+            tags[new_key] = sorted(set(tags.get(new_key, []) + moved))
+            await self._save_tags(account_id, tags)
         return True
+
+    async def record_batch(self, tag, info_json):
+        """Remember WHICH accounts each batch went to, so later changes can be aimed at exactly them."""
+        raw = await self.ctx.storage.get("batches")
+        data = json.loads(str(raw)) if raw else {}
+        data.pop(tag, None)
+        data[tag] = json.loads(info_json)
+        for old in list(data)[:-200]:  # keep the newest 200 only
+            del data[old]
+        await self.ctx.storage.put("batches", json.dumps(data))
+        return True
+
+    async def get_batches(self, tags_json):
+        raw = await self.ctx.storage.get("batches")
+        data = json.loads(str(raw)) if raw else {}
+        return json.dumps({t: data[t] for t in json.loads(tags_json) if t in data})
 
 
 def reply(data, status=200, headers=None):
     return Response(json.dumps(data), status=status,
                     headers={"Content-Type": "application/json", **NO_STORE, **(headers or {})})
+
+
+def _failure(e):
+    """Turn an exception into the JSON error reply."""
+    if isinstance(e, orders.BadRequest):
+        return reply({"error": str(e)}, 400)
+    if isinstance(e, ValueError):
+        return reply({"error": "Invalid request"}, 400)
+    if isinstance(e, kite.KiteError):
+        return reply({"error": str(e)}, 502)
+    print("unhandled", type(e).__name__, e)  # never leak internals to the browser
+    return reply({"error": "Server error. Check Zerodha order book before retrying any order."}, 500)
 
 
 def redirect(location):
@@ -161,39 +217,39 @@ class Default(WorkerEntrypoint):
             if not self.signed_in(request):
                 return reply({"error": "Please sign in"}, 401)
 
-            if request.method == "GET":
-                if path == "/api/accounts":
-                    return await self.accounts()
-                if path == "/api/instruments":
-                    return await self.instruments(query.get("exchange", [""])[0])
-                if path == "/api/status":
-                    return await self.status(query.get("tag", [""])[0], query.get("ids", [""])[0])
-                if path == "/api/orders":
-                    return await self.open_orders()
-                if path == "/api/positions":
-                    return await self.open_positions()
-                if path == "/auth/start":
-                    return self.auth_start(query.get("account", [""])[0])
-                if path == "/auth/callback":
-                    return await self.auth_callback(query)
-            elif request.method == "POST":
-                routes = {"/api/execute": self.execute, "/api/orders/modify": self.modify_orders,
-                          "/api/orders/cancel": self.cancel_orders, "/api/positions/exit": self.exit_positions,
-                          "/api/positions/convert": self.convert_positions}
-                if path in routes:
-                    return await routes[path](json.loads(await request.text()))
-                if path == "/api/logout":
-                    return reply({"ok": True}, headers={"Set-Cookie": "session=; Max-Age=0; Path=/"})
-            return reply({"error": "Not found"}, 404)
-        except orders.BadRequest as e:
-            return reply({"error": str(e)}, 400)
-        except ValueError:
-            return reply({"error": "Invalid request"}, 400)
-        except kite.KiteError as e:
-            return reply({"error": str(e)}, 502)
-        except Exception as e:  # never leak internals to the browser
-            print("unhandled", type(e).__name__, e)
-            return reply({"error": "Server error. Check Zerodha order book before retrying any order."}, 500)
+            raw = await request.text() if request.method == "POST" else ""  # a body can only be read once
+            call = lambda: self._route(request.method, path, query, raw)
+            if broadcast.SERVERS and broadcast.wants(request.method, path):
+                return await broadcast.run(request.method, path, url.query, raw, call, _failure, reply)
+            return await call()
+        except Exception as e:
+            return _failure(e)
+
+    async def _route(self, method, path, query, raw):
+        if method == "GET":
+            if path == "/api/accounts":
+                return await self.accounts()
+            if path == "/api/instruments":
+                return await self.instruments(query.get("exchange", [""])[0])
+            if path == "/api/status":
+                return await self.status(query.get("tag", [""])[0], query.get("ids", [""])[0])
+            if path == "/api/orders":
+                return await self.open_orders()
+            if path == "/api/positions":
+                return await self.open_positions()
+            if path == "/auth/start":
+                return self.auth_start(query.get("account", [""])[0])
+            if path == "/auth/callback":
+                return await self.auth_callback(query)
+        elif method == "POST":
+            routes = {"/api/execute": self.execute, "/api/orders/modify": self.modify_orders,
+                      "/api/orders/cancel": self.cancel_orders, "/api/positions/exit": self.exit_positions,
+                      "/api/positions/convert": self.convert_positions}
+            if path in routes:
+                return await routes[path](json.loads(raw))
+            if path == "/api/logout":
+                return reply({"ok": True}, headers={"Set-Cookie": "session=; Max-Age=0; Path=/"})
+        return reply({"error": "Not found"}, 404)
 
     # ---------- login / accounts ----------
     async def login(self, request, secure):
@@ -337,6 +393,17 @@ class Default(WorkerEntrypoint):
                           "price": form.get("price"), "trigger_price": form.get("trigger_price"), **extra},
                 "call": functools.partial(kite.place_order, self.env, key, token, form), "read": orders.read_result}
 
+    async def _remember(self, tag, stamp, rows):
+        keep = ("account", "tradingsymbol", "side", "quantity", "state")
+        try:
+            await self.store().record_batch(tag, json.dumps({"time": stamp, "legs": [{k: r.get(k) for k in keep} for r in rows]}))
+        except Exception as e:  # remembering must never stop trading
+            print("batch record failed:", type(e).__name__, e)
+
+    async def _batches(self, tags):
+        wanted = sorted({t for t in tags if t})
+        return json.loads(await self.store().get_batches(json.dumps(wanted))) if wanted else {}
+
     # ---------- place orders (one order or a basket) ----------
     async def execute(self, body):
         items = orders.parse_basket(body)
@@ -356,6 +423,9 @@ class Default(WorkerEntrypoint):
             raise orders.BadRequest("Nothing was sent. Not connected: " + ", ".join(sorted(offline)))
         if not await self.store().claim(items[0]["request_id"]):
             return reply({"error": "This batch was already submitted. Check the order book."}, 409)
+        stamp = datetime.now(IST).isoformat(timespec="seconds")
+        await self._remember(tag, stamp, [{"account": j["account"], **{k: j["info"][k] for k in ("tradingsymbol", "side", "quantity")},
+                                           "state": "planned"} for _s, j in legs])
 
         # BUY legs first (hedges lower the margin needed), then SELL legs. If any BUY leg did not go
         # through, the SELL legs are NOT sent, so you are never left with an unhedged short.
@@ -372,6 +442,7 @@ class Default(WorkerEntrypoint):
                     results.append(row)
                 continue
             results += await self._batch("ORDER", wave)
+        await self._remember(tag, stamp, results)
         return reply({"tag": tag, "results": results})
 
     # ---------- open orders: list, modify, cancel ----------
@@ -387,9 +458,10 @@ class Default(WorkerEntrypoint):
                                  "product": o["product"], "order_type": o["order_type"],
                                  "quantity": o["quantity"], "filled": o.get("filled_quantity") or 0,
                                  "price": o.get("price"), "trigger_price": o.get("trigger_price"),
-                                 "status": o["status"], "time": o.get("order_timestamp")})
+                                 "status": o["status"], "time": o.get("order_timestamp"),
+                                 "tag": o.get("tag") or next(iter(o.get("tags") or []), "")})
         rows.sort(key=lambda r: str(r["time"]), reverse=True)
-        return reply({"orders": rows, "problems": problems})
+        return reply({"orders": rows, "problems": problems, "batches": await self._batches(r["tag"] for r in rows)})
 
     async def _find_open(self, targets):
         """Every selected order must still be open and ours, or NOTHING is changed."""
@@ -463,12 +535,14 @@ class Default(WorkerEntrypoint):
                 if int(r.get("quantity") or 0):
                     k = orders.ledger_key(r["exchange"], r["tradingsymbol"], r["product"])
                     live[k], rows[k] = int(r["quantity"]), r
-            for k, q in json.loads(await self.store().reconcile(account_id, json.dumps(live))).items():
+            kept = json.loads(await self.store().reconcile(account_id, json.dumps(live)))
+            tags = json.loads(await self.store().get_tags(account_id))
+            for k, q in kept.items():
                 r = rows[k]
                 out[(account_id, k)] = {
                     "account": account_id, "exchange": r["exchange"], "tradingsymbol": r["tradingsymbol"],
                     "product": r["product"], "quantity": q, "average_price": r.get("average_price"),
-                    "last_price": r.get("last_price"),
+                    "last_price": r.get("last_price"), "batches": tags.get(k, []),
                     "position_type": "overnight" if int(r.get("overnight_quantity") or 0) else "day"}
 
         await asyncio.gather(*(one(a) for a in account_ids))
@@ -485,14 +559,15 @@ class Default(WorkerEntrypoint):
                          "lots": abs(qty) // lot if lot and abs(qty) % lot == 0 else None,
                          "pnl": round((ltp - avg) * qty, 2)})
         rows.sort(key=lambda r: (r["tradingsymbol"], r["account"]))
-        return reply({"positions": rows, "problems": problems})
+        return reply({"positions": rows, "problems": problems,
+                      "batches": await self._batches(t for r in rows for t in r["batches"])})
 
     async def exit_positions(self, body):
         request = orders.parse_exits(body)
         eff, problems = await self._effective(sorted({i["account"] for i in request["items"]}))
         if problems:
             raise orders.BadRequest("Nothing was sent. " + "; ".join(problems))
-        tag, jobs = "MT" + secrets.token_hex(6), []
+        tag, jobs = "MTX" + secrets.token_hex(5), []  # MTX = an exit batch
         for it in request["items"]:
             row = eff.get((it["account"], orders.ledger_key(it["exchange"], it["tradingsymbol"], it["product"])))
             if not row:
